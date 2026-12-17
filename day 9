@@ -1,0 +1,147 @@
+#!/usr/bin/env python3
+"""Daily email: weather, top 2 international news, top 2 Indian news.
+Standard library only. Designed to run once per GitHub Actions job."""
+import html
+import json
+import os
+import smtplib
+import ssl
+import sys
+import time
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+from datetime import datetime, timedelta, timezone
+from email.message import EmailMessage
+
+PLACE_NAME = os.getenv("PLACE_NAME") or "Nagercoil"
+LATITUDE = os.getenv("LATITUDE") or "8.1833"
+LONGITUDE = os.getenv("LONGITUDE") or "77.4119"
+TZ_NAME = "Asia/Kolkata"
+IST = timezone(timedelta(hours=5, minutes=30))
+
+WORLD_FEED = "https://feeds.bbci.co.uk/news/world/rss.xml"
+INDIA_FEED = "https://www.thehindu.com/news/national/feeder/default.rss"
+
+WMO = {0: "Clear", 1: "Mainly clear", 2: "Partly cloudy", 3: "Overcast", 45: "Fog",
+       48: "Rime fog", 51: "Light drizzle", 53: "Drizzle", 55: "Heavy drizzle",
+       56: "Freezing drizzle", 57: "Freezing drizzle", 61: "Light rain", 63: "Rain",
+       65: "Heavy rain", 66: "Freezing rain", 67: "Freezing rain", 71: "Light snow",
+       73: "Snow", 75: "Heavy snow", 77: "Snow grains", 80: "Light showers",
+       81: "Showers", 82: "Violent showers", 85: "Snow showers", 86: "Snow showers",
+       95: "Thunderstorm", 96: "Thunderstorm with hail", 99: "Thunderstorm with hail"}
+
+
+def download(url, attempts=3):
+    request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    for i in range(attempts):
+        try:
+            with urllib.request.urlopen(request, timeout=20) as response:
+                return response.read()
+        except OSError as error:
+            if i == attempts - 1:
+                raise
+            print(f"Network problem, retrying: {error}")
+            time.sleep(3 * (i + 1))
+
+
+def get_weather():
+    params = urllib.parse.urlencode({
+        "latitude": LATITUDE, "longitude": LONGITUDE, "timezone": TZ_NAME,
+        "forecast_days": 1,
+        "current": "temperature_2m,apparent_temperature,relative_humidity_2m,"
+                   "weather_code,wind_speed_10m",
+        "daily": "temperature_2m_max,temperature_2m_min,"
+                 "precipitation_probability_max,sunrise,sunset",
+    })
+    data = json.loads(download(f"https://api.open-meteo.com/v1/forecast?{params}"))
+    now = data["current"]
+    day = {key: values[0] for key, values in data["daily"].items()}
+    return [
+        ("Condition", WMO.get(now["weather_code"], "Unknown")),
+        ("Temperature", f"{now['temperature_2m']} °C "
+                        f"(feels {now['apparent_temperature']} °C)"),
+        ("Min / max", f"{day['temperature_2m_min']} / {day['temperature_2m_max']} °C"),
+        ("Rain chance", f"{day['precipitation_probability_max']}%"),
+        ("Humidity", f"{now['relative_humidity_2m']}%"),
+        ("Wind", f"{now['wind_speed_10m']} km/h"),
+        ("Sunrise / sunset", f"{day['sunrise'][-5:]} / {day['sunset'][-5:]}"),
+    ]
+
+
+def get_news(feed, count=2):
+    root = ET.fromstring(download(feed))
+    news = []
+    for item in root.iter("item"):
+        title = (item.findtext("title") or "").strip()
+        link = (item.findtext("link") or "").strip()
+        if title and link.startswith("http"):
+            news.append((title, link))
+        if len(news) == count:
+            break
+    if not news:
+        raise ValueError("No news items found in feed")
+    return news
+
+
+def build_email():
+    today = datetime.now(IST)
+    subject = f"Daily update: {PLACE_NAME}, {today:%d %b %Y}"
+    text, page, failed = [subject], [f"<h2>{html.escape(subject)}</h2>"], []
+
+    sections = [
+        (f"Weather in {PLACE_NAME}", get_weather, False),
+        ("International news", lambda: get_news(WORLD_FEED), True),
+        ("Indian news", lambda: get_news(INDIA_FEED), True),
+    ]
+    for title, fetch, is_news in sections:
+        text += ["", title]
+        page.append(f"<h3>{html.escape(title)}</h3>")
+        try:
+            rows = fetch()
+        except Exception as error:        # one bad source must not stop the email
+            print(f"{title} failed: {error}")
+            failed.append(title)
+            text.append("Unavailable today")
+            page.append("<p>Unavailable today</p>")
+            continue
+        page.append("<ul>")
+        for first, second in rows:
+            if is_news:
+                text.append(f"- {first}\n  {second}")
+                page.append(f'<li><a href="{html.escape(second)}">'
+                            f"{html.escape(first)}</a></li>")
+            else:
+                text.append(f"{first}: {second}")
+                page.append(f"<li>{html.escape(first)}: {html.escape(second)}</li>")
+        page.append("</ul>")
+
+    page.append("<p><small>Weather data by Open-Meteo.com</small></p>")
+    return subject, "\n".join(text), "".join(page), failed
+
+
+def send_email(subject, text, page):
+    sender = os.environ["GMAIL_ADDRESS"].strip()
+    password = os.environ["GMAIL_APP_PASSWORD"].replace(" ", "")
+    message = EmailMessage()
+    message["Subject"] = subject
+    message["From"] = sender
+    message["To"] = os.environ["RECEIVER_EMAIL"].strip()
+    message.set_content(text)
+    message.add_alternative(page, subtype="html")
+    with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=30,
+                          context=ssl.create_default_context()) as smtp:
+        smtp.login(sender, password)
+        smtp.send_message(message)
+    print("Email sent")
+
+
+def main():
+    subject, text, page, failed = build_email()
+    send_email(subject, text, page)
+    if failed:                            # mark the run red so you get notified
+        sys.exit(f"Sent with missing sections: {', '.join(failed)}")
+
+
+if __name__ == "__main__":
+    main()
